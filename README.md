@@ -11,8 +11,9 @@ evaluation harness strict enough to tell when it is wrong.
 > below are measured; generation numbers are not yet** — the generation pipeline
 > is fully tested against a scripted client but has never been run against a
 > live model, because no API key was configured. Planner decomposition and
-> reranking are not built; the retrieval regression gate is. This README says which is which, and
-> reports the numbers that exist rather than the ones intended.
+> reranking are not built; the retrieval regression gate is, and runs in CI.
+> This README says which is which, and reports the numbers that exist rather
+> than the ones intended.
 
 ## The problem
 
@@ -323,7 +324,8 @@ Built, measured ✅ · planned ⬜:
 | Fabricated citations — cited an excerpt never retrieved | ✅ built, not yet run live |
 | Token and cost accounting per question | ✅ built, not yet run live |
 | p95 latency per query | ⬜ |
-| CI gates: a prompt change that raises the drop rate fails the build | ⬜ |
+| CI gate: a retrieval regression fails the build | ✅ built, runs weekly |
+| CI gate: a prompt change that raises the claim drop rate fails the build | ⬜ needs the generation numbers first |
 
 **Grounded answer rate needs no LLM judge.** The golden set already carries the
 span the answer must contain, so correctness is a substring test against the
