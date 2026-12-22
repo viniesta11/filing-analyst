@@ -27,7 +27,10 @@ def test_hidden_elements_are_dropped():
 
 
 def test_script_and_style_are_dropped():
-    html = b"<html><body><script>var x=1;</script><style>p{color:red}</style><p>body</p></body></html>"
+    html = (
+        b"<html><body><script>var x=1;</script>"
+        b"<style>p{color:red}</style><p>body</p></body></html>"
+    )
     assert to_text(html).strip() == "body"
 
 

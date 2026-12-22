@@ -1,0 +1,77 @@
+name: ci
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  schedule:
+    # Weekly, so the retrieval gate keeps running against live EDGAR even in a
+    # quiet week. A gate nobody runs is a gate nobody trusts.
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+jobs:
+  test:
+    # The whole suite is hermetic: no network, no API key, no model download.
+    # That is the property worth protecting, so it runs on every push.
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - run: pip install -e ".[dev]"
+      - run: ruff check .
+      - run: pytest -q
+
+  retrieval-gate:
+    # Deliberately NOT on push. This job fetches real filings from SEC EDGAR
+    # and downloads a 130 MB embedding model, so making every commit wait on
+    # another organisation's rate limiter would buy flakiness, not safety.
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.13"
+          cache: pip
+
+      - name: EDGAR requires a real contact address
+        env:
+          EDGAR_USER_AGENT: ${{ secrets.EDGAR_USER_AGENT }}
+        run: |
+          if [ -z "$EDGAR_USER_AGENT" ]; then
+            echo "::error::EDGAR_USER_AGENT secret is not set."
+            echo "SEC's fair-access policy requires a real name and email in the"
+            echo "User-Agent. Set the secret to something like"
+            echo "'filing-analyst you@example.com'. Failing rather than skipping:"
+            echo "a gate that quietly skips is indistinguishable from one that passes."
+            exit 1
+          fi
+
+      - run: pip install -e ".[dev,rag]"
+
+      - name: Cache the embedding model
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/huggingface
+          key: hf-bge-small-en-v1.5
+
+      - name: Ingest the filings the golden set was written against
+        env:
+          EDGAR_USER_AGENT: ${{ secrets.EDGAR_USER_AGENT }}
+        run: filing-analyst ingest --ticker AAPL --forms 10-K --limit 2
+
+      - name: Build the index
+        run: filing-analyst index
+
+      - name: Retrieval quality must not regress
+        # The gate fingerprints the corpus and refuses to compare across
+        # different ones, so when Apple files a new 10-K this fails with
+        # "corpus mismatch" rather than inventing a quality regression.
+        run: filing-analyst gate

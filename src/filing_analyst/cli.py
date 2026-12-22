@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import datetime as _dt
 import json
 import logging
 import os
@@ -123,6 +124,30 @@ def build_parser() -> argparse.ArgumentParser:
     )
     _add_retriever_flags(ask)
 
+    gate = subcommands.add_parser(
+        "gate",
+        help="fail if retrieval quality regressed against recorded thresholds",
+    )
+    gate.add_argument("--index", default="data/index")
+    gate.add_argument("--golden", default="eval/golden.jsonl")
+    gate.add_argument("--thresholds", default="eval/thresholds.json")
+    gate.add_argument(
+        "--record",
+        action="store_true",
+        help="write the current numbers as the new baseline instead of checking",
+    )
+    gate.add_argument(
+        "--slack-questions",
+        type=float,
+        default=1.0,
+        help=(
+            "how many questions of regression to tolerate (default: 1). "
+            "The tolerance is expressed in questions, not percent, because "
+            "the metric cannot move in smaller steps than one question."
+        ),
+    )
+    _add_retriever_flags(gate)
+
     return parser
 
 
@@ -176,7 +201,130 @@ def main(argv: list[str] | None = None) -> int:
         return _eval(args)
     if args.command == "ask":
         return _ask(args)
+    if args.command == "gate":
+        return _gate(args)
     return 2
+
+
+GATE_DEPTHS = (1, 5, 10)
+
+
+def _corpus_fingerprint(store, questions) -> dict:
+    """Identify the corpus the numbers were measured on.
+
+    Comparing a score measured on one corpus against a baseline recorded on
+    another is not a regression check, it is a category error: the gate would
+    report a quality drop when all that changed was the filings indexed. The
+    gate refuses that comparison rather than explaining a red build wrongly.
+    """
+    accessions = sorted({chunk.accession for chunk in store.chunks})
+    return {
+        "chunks": len(store.chunks),
+        "accessions": accessions,
+        "questions": len(list(questions)),
+    }
+
+
+def _gate_metrics(retriever, questions) -> tuple[dict, int]:
+    from filing_analyst.evaluation import evaluate
+
+    reports = {depth: evaluate(retriever, questions, k=depth) for depth in GATE_DEPTHS}
+    metrics = {}
+    for depth in GATE_DEPTHS:
+        metrics[f"phrase_recall_at_{depth}"] = reports[depth].phrase_recall
+    metrics["section_recall_at_10"] = reports[10].section_recall
+    metrics["mrr_at_10"] = reports[10].mean_reciprocal_rank
+    return metrics, reports[GATE_DEPTHS[0]].graded
+
+
+def _gate(args: argparse.Namespace) -> int:
+    _load_dotenv()
+    from filing_analyst.evaluation import load_golden
+
+    store = _load_index(args.index)
+    if store is None:
+        return 1
+
+    golden_path = Path(args.golden)
+    if not golden_path.exists():
+        print(f"no golden set at {golden_path}", file=sys.stderr)
+        return 1
+    questions = load_golden(golden_path)
+
+    retriever = _make_retriever(store, args)
+    metrics, graded = _gate_metrics(retriever, questions)
+    fingerprint = _corpus_fingerprint(store, questions)
+
+    # The golden set has a finite number of questions, so every recall figure
+    # moves in steps of 1/graded and nothing finer is measurable. A tolerance
+    # tighter than one question would fail on noise the harness cannot even
+    # represent; one expressed in percent silently becomes exactly that as the
+    # golden set grows.
+    slack = args.slack_questions / graded if graded else 0.0
+
+    payload = {
+        "recorded_at": _dt.datetime.now(_dt.UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "retriever": args.retriever
+        + (f"/{args.fusion}" if args.retriever == "hybrid" else ""),
+        "graded_questions": graded,
+        "corpus": fingerprint,
+        "metrics": {name: round(value, 4) for name, value in metrics.items()},
+    }
+
+    thresholds_path = Path(args.thresholds)
+    if args.record:
+        thresholds_path.parent.mkdir(parents=True, exist_ok=True)
+        thresholds_path.write_text(json.dumps(payload, indent=2) + "\n", encoding="utf-8")
+        print(json.dumps(payload, indent=2))
+        print(f"\nrecorded to {thresholds_path}")
+        return 0
+
+    if not thresholds_path.is_file():
+        print(
+            f"no thresholds at {thresholds_path}. "
+            "Run `filing-analyst gate --record` first.",
+            file=sys.stderr,
+        )
+        return 1
+
+    recorded = json.loads(thresholds_path.read_text(encoding="utf-8"))
+    if recorded.get("corpus") != fingerprint:
+        print("corpus mismatch: these numbers were measured on a different index.", file=sys.stderr)
+        print(f"  recorded: {recorded.get('corpus')}", file=sys.stderr)
+        print(f"  measured: {fingerprint}", file=sys.stderr)
+        print("Re-record the baseline instead of comparing across corpora.", file=sys.stderr)
+        return 1
+
+    regressed = []
+    rows = []
+    for name, value in metrics.items():
+        limit = recorded["metrics"].get(name)
+        if limit is None:
+            rows.append((name, None, value, "new"))
+            continue
+        ok = value >= limit - slack - 1e-9
+        rows.append((name, limit, value, "ok" if ok else "REGRESSED"))
+        if not ok:
+            regressed.append(name)
+
+    width = max(len(name) for name, *_ in rows)
+    print(f"{'metric':<{width}}  {'recorded':>9}  {'measured':>9}  verdict")
+    for name, limit, value, verdict in rows:
+        shown = f"{limit:.4f}" if limit is not None else "-"
+        print(f"{name:<{width}}  {shown:>9}  {value:>9.4f}  {verdict}")
+    print(
+        f"\ntolerance: {args.slack_questions:g} question(s) of {graded} "
+        f"= {slack:.1%}"
+    )
+
+    if regressed:
+        print(
+            f"\n{len(regressed)} metric(s) regressed: {', '.join(regressed)}",
+            file=sys.stderr,
+        )
+        return 1
+    print("\nall gates pass")
+    return 0
 
 
 def _ingest(args: argparse.Namespace) -> int:
@@ -402,7 +550,6 @@ def _search(args: argparse.Namespace) -> int:
 def _eval(args: argparse.Namespace) -> int:
     _load_dotenv()
     from filing_analyst.evaluation import evaluate, load_golden, validate_golden
-    from filing_analyst.retrieval import DenseRetriever
 
     store = _load_index(args.index)
     if store is None:

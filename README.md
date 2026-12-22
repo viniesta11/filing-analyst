@@ -1,5 +1,7 @@
 # filing-analyst
 
+[![ci](https://github.com/viniesta11/filing-analyst/actions/workflows/ci.yml/badge.svg)](https://github.com/viniesta11/filing-analyst/actions/workflows/ci.yml)
+
 Cited question answering over SEC filings — and, more to the point, an
 evaluation harness strict enough to tell when it is wrong.
 
@@ -8,8 +10,8 @@ evaluation harness strict enough to tell when it is wrong.
 > generation with an independent verifier are all built. **Retrieval numbers
 > below are measured; generation numbers are not yet** — the generation pipeline
 > is fully tested against a scripted client but has never been run against a
-> live model, because no API key was configured. Planner decomposition,
-> reranking and CI gates are not built. This README says which is which, and
+> live model, because no API key was configured. Planner decomposition and
+> reranking are not built; the retrieval regression gate is. This README says which is which, and
 > reports the numbers that exist rather than the ones intended.
 
 ## The problem
@@ -105,7 +107,7 @@ reasonable designs.
 ```bash
 cp .env.example .env          # then put your own contact address in it
 pip install -e ".[dev,rag]"
-pytest                        # 173 tests, no network, no API key
+pytest                        # 182 tests, no network, no API key
 filing-analyst ingest --ticker AAPL --forms 10-K --limit 2
 filing-analyst sections data/raw/320193_10-K_0000320193-25-000079.json
 filing-analyst index
@@ -113,6 +115,7 @@ filing-analyst search "how did Greater China net sales change" -k 5
 filing-analyst search "supplier facilities" --retriever lexical
 filing-analyst eval --compare
 filing-analyst ask "where are supplier facilities?"   # needs ANTHROPIC_API_KEY
+filing-analyst gate                                   # fail if retrieval regressed
 ```
 
 Parsing a real filing:
@@ -338,6 +341,49 @@ To produce the generation numbers, set `ANTHROPIC_API_KEY` in `.env` and run:
 filing-analyst ask "how did Greater China net sales change in 2025?" --show-dropped
 filing-analyst eval --answers -k 8
 ```
+
+## CI, and what a gate is allowed to claim
+
+Two jobs, split by what they can honestly promise.
+
+**`test` runs on every push**, on Python 3.11, 3.12 and 3.13. The whole suite is
+hermetic — no network, no API key, no model download — and that property is the
+reason it can gate every commit. 182 tests, plus `ruff`.
+
+**`retrieval-gate` runs weekly and on demand, never on push.** It fetches real
+filings from EDGAR and downloads a 130 MB embedding model, so putting it in
+front of every commit would buy flakiness rather than safety: a red build caused
+by someone else's rate limiter teaches a team to ignore red builds.
+
+`filing-analyst gate` compares the current numbers against `eval/thresholds.json`:
+
+| metric | recorded |
+|---|---:|
+| phrase recall @1 | 0.6364 |
+| phrase recall @5 | 0.9545 |
+| phrase recall @10 | 1.0000 |
+| section recall @10 | 1.0000 |
+| MRR @10 | 0.7818 |
+
+Three decisions in that gate are worth more than the numbers:
+
+**The tolerance is counted in questions, not percent.** The golden set has 22
+graded questions, so every recall figure moves in steps of 1/22 = 4.5 points and
+nothing finer is measurable. A 2% tolerance would sound stricter and would in
+fact fail on a change the harness cannot represent; the default tolerates one
+question of movement and is stated that way.
+
+**The gate fingerprints the corpus and refuses to compare across different
+ones.** Scores measured on two Apple 10-Ks are not comparable with scores
+measured on three, and reporting that difference as a quality regression is a
+category error. When Apple files a new 10-K the scheduled run fails with
+`corpus mismatch` and says to re-record — a true statement instead of a
+plausible, wrong one.
+
+**A missing secret fails rather than skips.** EDGAR's fair-access policy needs a
+real contact address in the User-Agent, supplied as the `EDGAR_USER_AGENT`
+secret. Without it the job stops with an error, because a gate that quietly
+skips is indistinguishable on the dashboard from one that passed.
 
 ## Deliberate non-choices
 

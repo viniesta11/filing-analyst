@@ -201,7 +201,8 @@ def test_scoping_to_accession_keeps_years_apart():
         char_end=24,
     )
     store = NumpyStore(embedder.dimension)
-    store.add([this_year, last_year], embedder.encode([c.embed_text for c in [this_year, last_year]]))
+    both = [this_year, last_year]
+    store.add(both, embedder.encode([c.embed_text for c in both]))
 
     report = evaluate(DenseRetriever(store, embedder), [QUESTION], k=5)
     hits = report.results[0].hits

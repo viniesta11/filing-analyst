@@ -1,0 +1,20 @@
+{
+  "recorded_at": "2026-12-22T16:16:03Z",
+  "retriever": "hybrid/rrf",
+  "graded_questions": 22,
+  "corpus": {
+    "chunks": 408,
+    "accessions": [
+      "0000320193-25-000079",
+      "0000320193-26-000026"
+    ],
+    "questions": 25
+  },
+  "metrics": {
+    "phrase_recall_at_1": 0.6364,
+    "phrase_recall_at_5": 0.9545,
+    "phrase_recall_at_10": 1.0,
+    "section_recall_at_10": 1.0,
+    "mrr_at_10": 0.7818
+  }
+}

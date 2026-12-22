@@ -262,7 +262,7 @@ class AnswerResult:
     """What the pipeline did with one golden question."""
 
     question: GoldenQuestion
-    answer: "Answer"
+    answer: Answer
 
     @property
     def grounded(self) -> bool:
