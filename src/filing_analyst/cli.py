@@ -83,6 +83,7 @@ def build_parser() -> argparse.ArgumentParser:
     search.add_argument("-k", type=int, default=5)
     search.add_argument("--items", default=None, help="restrict to these items")
     search.add_argument("--chars", type=int, default=300, help="excerpt length")
+    _add_retriever_flags(search)
 
     evaluate_cmd = subcommands.add_parser(
         "eval", help="score retrieval against the golden set"
@@ -96,8 +97,35 @@ def build_parser() -> argparse.ArgumentParser:
     evaluate_cmd.add_argument(
         "--no-validate", action="store_true", help="skip the golden-set sanity check"
     )
+    evaluate_cmd.add_argument(
+        "--compare",
+        action="store_true",
+        help="score every retriever side by side instead of just one",
+    )
+    _add_retriever_flags(evaluate_cmd)
 
     return parser
+
+
+def _add_retriever_flags(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument(
+        "--retriever",
+        choices=("dense", "lexical", "hybrid"),
+        default="hybrid",
+        help="retrieval strategy (default: hybrid)",
+    )
+    parser.add_argument(
+        "--fusion",
+        choices=("rrf", "weighted"),
+        default="rrf",
+        help="how hybrid combines the two rankings (default: rrf)",
+    )
+    parser.add_argument(
+        "--alpha",
+        type=float,
+        default=0.5,
+        help="weight on the dense arm for --fusion weighted (default: 0.5)",
+    )
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -301,16 +329,39 @@ def _load_index(path: str):
     return NumpyStore.load(directory)
 
 
+def _make_retriever(store, args: argparse.Namespace, kind: str | None = None):
+    """Build the requested retriever.
+
+    The dense arm needs the embedding model; the lexical arm does not, so a
+    lexical-only run stays free of torch entirely.
+    """
+    from filing_analyst.retrieval import DenseRetriever, HybridRetriever, LexicalRetriever
+
+    kind = kind or args.retriever
+    if kind == "lexical":
+        return LexicalRetriever(store.chunks)
+
+    embedder = _build_embedder(store.embedder_name or "BAAI/bge-small-en-v1.5")
+    dense = DenseRetriever(store, embedder)
+    if kind == "dense":
+        return dense
+    return HybridRetriever(
+        dense,
+        LexicalRetriever(store.chunks),
+        method=getattr(args, "fusion", "rrf"),
+        alpha=getattr(args, "alpha", 0.5),
+    )
+
+
 def _search(args: argparse.Namespace) -> int:
     _load_dotenv()
-    from filing_analyst.retrieval import DenseRetriever, Scope
+    from filing_analyst.retrieval import Scope
 
     store = _load_index(args.index)
     if store is None:
         return 1
 
-    embedder = _build_embedder(store.embedder_name or "BAAI/bge-small-en-v1.5")
-    retriever = DenseRetriever(store, embedder)
+    retriever = _make_retriever(store, args)
     items = _parse_items(args.items)
     scope = Scope(items=frozenset(items)) if items else None
 
@@ -353,10 +404,12 @@ def _eval(args: argparse.Namespace) -> int:
                 print(f"  - {problem}", file=sys.stderr)
             return 1
 
-    embedder = _build_embedder(store.embedder_name or "BAAI/bge-small-en-v1.5")
-    retriever = DenseRetriever(store, embedder)
     depths = sorted(set(args.k or [1, 3, 5, 10]))
 
+    if args.compare:
+        return _eval_compare(store, args, questions, depths)
+
+    retriever = _make_retriever(store, args)
     reports = {depth: evaluate(retriever, questions, k=depth) for depth in depths}
 
     if args.json:
@@ -364,9 +417,11 @@ def _eval(args: argparse.Namespace) -> int:
         return 0
 
     first = reports[depths[0]]
+    label = args.retriever + (f"/{args.fusion}" if args.retriever == "hybrid" else "")
     print(
-        f"{len(store)} chunks indexed | {first.graded} graded questions, "
-        f"{first.skipped_unanswerable} unanswerable held back for the refusal stage\n"
+        f"{len(store)} chunks indexed | retriever: {label} | {first.graded} graded "
+        f"questions, {first.skipped_unanswerable} unanswerable held back "
+        f"for the refusal stage\n"
     )
     print(f"{'k':>4}  {'section recall':>14}  {'phrase recall':>13}  {'MRR':>6}  {'P@k':>6}")
     for depth in depths:
@@ -384,6 +439,66 @@ def _eval(args: argparse.Namespace) -> int:
             print(f"            wanted: {miss.question.must_contain}")
     else:
         print(f"\nevery answer span retrieved at k={depths[-1]}")
+    return 0
+
+
+def _eval_compare(store, args: argparse.Namespace, questions, depths: list[int]) -> int:
+    """Score every retriever on the same golden set, side by side.
+
+    The comparison is the deliverable, not the hybrid number on its own: a
+    hybrid score means nothing without the baseline it is supposed to beat, and
+    the lexical-only column is what shows whether fusion is actually combining
+    two useful signals or just carrying one of them.
+    """
+    from filing_analyst.evaluation import evaluate
+    from filing_analyst.retrieval import HybridRetriever, LexicalRetriever
+
+    dense = _make_retriever(store, args, kind="dense")
+    lexical = LexicalRetriever(store.chunks)
+    variants = {
+        "dense": dense,
+        "lexical": lexical,
+        "hybrid/rrf": HybridRetriever(dense, lexical, method="rrf"),
+        "hybrid/weighted": HybridRetriever(
+            dense, lexical, method="weighted", alpha=args.alpha
+        ),
+    }
+
+    results = {
+        name: {depth: evaluate(retriever, questions, k=depth) for depth in depths}
+        for name, retriever in variants.items()
+    }
+
+    if args.json:
+        print(
+            json.dumps(
+                {
+                    name: {str(d): r.as_dict() for d, r in by_depth.items()}
+                    for name, by_depth in results.items()
+                },
+                indent=2,
+            )
+        )
+        return 0
+
+    sample = results["dense"][depths[0]]
+    print(
+        f"{len(store)} chunks indexed | {sample.graded} graded questions, "
+        f"{sample.skipped_unanswerable} unanswerable held back\n"
+    )
+    print("phrase recall @k  (the honest metric)\n")
+    header = "  ".join(f"{('k=' + str(d)):>7}" for d in depths)
+    print(f"{'retriever':<18}{header}  {'MRR':>7}")
+    for name, by_depth in results.items():
+        cells = "  ".join(f"{by_depth[d].phrase_recall:>6.1%}" + " " for d in depths)
+        mrr = by_depth[depths[-1]].mean_reciprocal_rank
+        print(f"{name:<18}{cells} {mrr:>7.3f}")
+
+    print("\nquestions no retriever found, by variant:")
+    for name, by_depth in results.items():
+        misses = by_depth[depths[-1]].misses
+        ids = ", ".join(m.question.id for m in misses) or "none"
+        print(f"  {name:<18} {ids}")
     return 0
 
 

@@ -31,7 +31,7 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from filing_analyst.retrieval import DenseRetriever, Retrieved, Scope
+from filing_analyst.retrieval import Retrieved, Retriever, Scope
 
 _WS = re.compile(r"\s+")
 
@@ -162,7 +162,7 @@ def grade_question(question: GoldenQuestion, hits: Sequence[Retrieved]) -> Quest
 
 
 def evaluate(
-    retriever: DenseRetriever,
+    retriever: Retriever,
     questions: Iterable[GoldenQuestion],
     *,
     k: int = 10,

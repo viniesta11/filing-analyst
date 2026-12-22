@@ -3,10 +3,10 @@
 Cited question answering over SEC filings — and, more to the point, an
 evaluation harness strict enough to tell when it is wrong.
 
-> **Status: stages 1–2 of 6.** Ingestion, structure-aware parsing, chunking,
-> embedding, dense retrieval and the retrieval evaluation harness all work
-> end-to-end against live EDGAR. Answer generation, the agent pipeline, hybrid
-> search and CI gates are not built yet. This README says which is which, and
+> **Status: stages 1–3 of 6.** Ingestion, structure-aware parsing, chunking,
+> embedding, dense/lexical/hybrid retrieval and the retrieval evaluation harness
+> all work end-to-end against live EDGAR. Answer generation, the agent pipeline,
+> reranking and CI gates are not built yet. This README says which is which, and
 > reports the numbers that exist rather than the ones intended.
 
 ## The problem
@@ -26,58 +26,89 @@ answer is worse than no answer.
 
 Corpus: Apple's FY2025 and FY2026 10-Ks — 408 chunks, 18 sections. Golden set:
 25 questions, every expected phrase verified to exist in the corpus before the
-harness is believed. Retrieval is dense-only (`BAAI/bge-small-en-v1.5`, 384-d,
-CPU), scored against the 22 answerable questions; the 3 unanswerable ones are
-held back for the refusal metrics in the generation stage.
+harness is believed. Scored against the 22 answerable questions; the 3
+unanswerable ones are held back for the refusal metrics in the generation stage.
+Embeddings are `BAAI/bge-small-en-v1.5` (384-d, CPU).
 
-| k | section recall | phrase recall | MRR | P@k |
-|---:|---:|---:|---:|---:|
-| 1 | 77.3% | 63.6% | 0.636 | 0.636 |
-| 3 | 86.4% | 90.9% | 0.758 | 0.409 |
-| 5 | 90.9% | **95.5%** | 0.767 | 0.327 |
-| 10 | 95.5% | 95.5% | 0.767 | 0.191 |
+**Phrase recall @k** — does a retrieved chunk actually contain a span of the
+answer?
 
-**Phrase recall is the honest number.** Section recall only asks whether a
-retrieved chunk came from the right item, and Item 1A is 68,000 characters —
-landing anywhere inside it is weak evidence. Phrase recall asks whether a
-retrieved chunk actually contains a span of the answer.
+| retriever | k=1 | k=3 | k=5 | k=10 | MRR |
+|---|---:|---:|---:|---:|---:|
+| dense | **63.6%** | 90.9% | 95.5% | 95.5% | 0.767 |
+| lexical (BM25) | 54.5% | 90.9% | 95.5% | **100.0%** | 0.736 |
+| hybrid / RRF | **63.6%** | 90.9% | 95.5% | **100.0%** | 0.782 |
+| hybrid / weighted | **63.6%** | 90.9% | **100.0%** | **100.0%** | **0.786** |
+
+Phrase recall is the metric to quote. Section recall — whether a chunk came from
+the right item at all — reads higher (77.3% → 95.5% for dense across k) but Item
+1A is 68,000 characters, so landing anywhere inside it is weak evidence.
 
 Reproduce with:
 
 ```bash
 filing-analyst ingest --ticker AAPL --forms 10-K --limit 2
 filing-analyst index
-filing-analyst eval -k 1 -k 3 -k 5 -k 10
+filing-analyst eval --compare -k 1 -k 3 -k 5 -k 10
 ```
 
-### What the one failure is worth
+### What that table does and does not show
 
-One question never retrieves its answer at any depth: *"Where are most of
-Apple's supplier manufacturing and assembly facilities located?"* The target
-passage sits at **rank 18 of 193**, and the chunks ranked above it are all
-genuinely on-topic — outsourcing partners, custom components, the Cupertino
-headquarters. They simply do not contain the fact.
+**Hybrid wins, and the margin is small.** MRR goes from 0.767 to 0.786 — about
+2.5% relative. With 22 graded questions, **one question is worth 4.5 percentage
+points**, so the k=5 gap between dense and hybrid/weighted is literally one
+question. RRF versus weighted is a tie that this golden set cannot separate;
+telling them apart would need a few hundred questions, not twenty-two. Anyone
+reading 0.786 > 0.782 as a result is reading noise.
 
-The answer is buried mid-paragraph in a risk factor that is mostly about
-international operations and economic conditions, so the sentence
-*"...are located outside the U.S."* carries little of that chunk's semantic
-weight. A lexical search would have found that string immediately.
+**The defensible claim is structural, not statistical.** Dense retrieval
+systematically cannot find a fact that sits mid-paragraph inside a passage about
+something else, because the sentence carrying it contributes almost nothing to
+the chunk's embedding. Lexical search has no such problem and no opinion about
+meaning. Tracking the one question dense never answered — *"Where are most of
+Apple's supplier manufacturing and assembly facilities located?"* — through each
+retriever:
 
-That is the case for hybrid retrieval, stated as a measurement rather than an
-assumption — which is why the baseline was built first. Dense-only is the
-control, and stage 3 now has a number to beat.
+| retriever | rank of the chunk holding the answer |
+|---|---:|
+| dense | 18 |
+| lexical | **1** |
+| hybrid / RRF | 6 |
+| hybrid / weighted | 2 |
+
+Everything dense ranked above it was genuinely on-topic — outsourcing partners,
+custom components, the Cupertino headquarters — and none of it contained the
+fact. BM25 found it instantly, because the question used the words the filing
+used.
+
+**Neither arm dominates, which is the actual argument for fusion.** Lexical is
+best at k=10 and *worst* at k=1 (54.5% against dense's 63.6%): it finds the
+answer but ranks it behind keyword-dense boilerplate. The two have complementary
+failure modes, so fusing them beats switching to whichever looked better.
+
+**RRF is the weaker fusion here, for a legible reason.** It uses ranks only and
+damps with k=60, so a chunk at rank 18 in one arm and rank 1 in the other
+averages out to rank 6. Weighted fusion keeps the magnitude — lexical's score of
+16.3 was far above its own field — and lands it at rank 2. RRF's rank-only
+design is exactly what makes it robust without calibration, and exactly what
+costs it here.
+
+**The honest next step is a bigger golden set**, not a better retriever. At 22
+questions the harness can detect a structural failure but cannot rank two
+reasonable designs.
 
 ## What works today
 
 ```bash
 cp .env.example .env          # then put your own contact address in it
 pip install -e ".[dev,rag]"
-pytest                        # 112 tests, no network, no API key
+pytest                        # 141 tests, no network, no API key
 filing-analyst ingest --ticker AAPL --forms 10-K --limit 2
 filing-analyst sections data/raw/320193_10-K_0000320193-25-000079.json
 filing-analyst index
 filing-analyst search "how did Greater China net sales change" -k 5
-filing-analyst eval
+filing-analyst search "supplier facilities" --retriever lexical
+filing-analyst eval --compare
 ```
 
 Parsing a real filing:
@@ -190,13 +221,16 @@ EDGAR ingest ──► section parser ──► chunker ──► embeddings ─
    (10-K/Q/8-K)    (Item 1A, 7, 8)   (paragraph-  (local, CPU)  (exact cosine)
        ✅                ✅           aware) ✅        ✅              ✅
                                                          │
-                                                  dense retrieval ✅
-                                                  + scope filter  ✅
-                                                         │
-  question ──► PLANNER agent ──► RETRIEVER agent ──► VERIFIER agent ──► answer
-      ⬜      decomposes into    hybrid search ⬜     checks every  ⬜   + citations
-              sub-questions ⬜   + reranking   ⬜     claim against        (or refusal)
-                                                     the retrieved text
+                                       ┌─────────────────┴─────────────────┐
+                                  dense arm ✅                    BM25 arm ✅
+                                       └──────────► fusion ◄──────────────┘
+                                            (RRF | weighted) ✅
+                                          + scope predicate   ✅
+                                                  │
+  question ──► PLANNER agent ──► retrieval ✅ ──► VERIFIER agent ──► answer
+      ⬜      decomposes into    + reranking ⬜    checks every  ⬜   + citations
+              sub-questions ⬜                    claim against        (or refusal)
+                                                  the retrieved text
 ```
 
 The verifier is the interesting one: it reads the draft answer alongside the
@@ -223,6 +257,7 @@ Built, measured ✅ · planned ⬜:
 |---|---|
 | Section recall@k | ✅ |
 | Phrase recall@k, MRR, P@k | ✅ |
+| Side-by-side retriever comparison | ✅ |
 | Golden-set/corpus consistency check | ✅ |
 | Citation accuracy — does the cited paragraph contain the claim? | ⬜ |
 | Hallucination rate — unsupported claims per 100 answers | ⬜ |
@@ -239,8 +274,19 @@ Built, measured ✅ · planned ⬜:
   to confound the retrieval metrics while the chunker is still changing. The
   store sits behind a protocol, so swapping it is a one-file change when the
   numbers call for it — not when the acronym becomes fashionable.
-- **No hybrid search yet, no reranker, no agents.** Adding them before the
-  baseline was measured would mean never knowing what any of them was worth.
+- **BM25 is implemented here, not imported.** It is sixty lines, so the
+  dependency would cost more than it saves — and the tokeniser has to be *this*
+  tokeniser. Filings are full of figures like `416,161` and `132.4`, and a
+  tokeniser that splits on every punctuation mark turns those into `416` and
+  `161`, which both destroys the match and pollutes the term statistics with
+  meaningless unigrams.
+- **The lexical arm indexes the verbatim text, not `embed_text`.** The
+  provenance prefix would add "Apple Inc. 10-K Item 1A Risk Factors" to every
+  single document, inflating the document frequency of exactly the terms a
+  scoped query uses and flattening their IDF to nothing.
+- **No reranker and no agents yet.** Same discipline as the hybrid: adding them
+  before the current numbers exist would mean never knowing what either was
+  worth.
 - **Embeddings run locally on CPU**, so retrieval can be built and evaluated at
   zero API cost — which is what makes it affordable to run the harness on every
   change instead of occasionally.
