@@ -102,7 +102,26 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="score every retriever side by side instead of just one",
     )
+    evaluate_cmd.add_argument(
+        "--answers",
+        action="store_true",
+        help="score generation instead of retrieval (needs ANTHROPIC_API_KEY)",
+    )
     _add_retriever_flags(evaluate_cmd)
+
+    ask = subcommands.add_parser(
+        "ask", help="answer a question with citations (needs ANTHROPIC_API_KEY)"
+    )
+    ask.add_argument("question", help="the question, quoted")
+    ask.add_argument("--index", default="data/index")
+    ask.add_argument("-k", type=int, default=8, help="excerpts to retrieve")
+    ask.add_argument("--items", default=None, help="restrict to these items")
+    ask.add_argument(
+        "--show-dropped",
+        action="store_true",
+        help="also print the claims the verifier cut, and why",
+    )
+    _add_retriever_flags(ask)
 
     return parser
 
@@ -155,6 +174,8 @@ def main(argv: list[str] | None = None) -> int:
         return _search(args)
     if args.command == "eval":
         return _eval(args)
+    if args.command == "ask":
+        return _ask(args)
     return 2
 
 
@@ -404,6 +425,11 @@ def _eval(args: argparse.Namespace) -> int:
                 print(f"  - {problem}", file=sys.stderr)
             return 1
 
+    if args.answers:
+        # -k is repeatable for retrieval depths; generation takes one value.
+        args.k = (args.k or [8])[-1]
+        return _eval_answers(store, args, questions)
+
     depths = sorted(set(args.k or [1, 3, 5, 10]))
 
     if args.compare:
@@ -439,6 +465,113 @@ def _eval(args: argparse.Namespace) -> int:
             print(f"            wanted: {miss.question.must_contain}")
     else:
         print(f"\nevery answer span retrieved at k={depths[-1]}")
+    return 0
+
+
+def _build_pipeline(store, args: argparse.Namespace):
+    """Assemble the answer pipeline, or exit with a usable message."""
+    from filing_analyst.generation import AnthropicClient
+    from filing_analyst.pipeline import Answerer, AnswerPipeline, Verifier
+
+    try:
+        client = AnthropicClient()
+    except RuntimeError as exc:
+        raise SystemExit(str(exc)) from exc
+
+    answerer_model = os.environ.get("ANSWERER_MODEL") or "claude-sonnet-5-5"
+    verifier_model = os.environ.get("VERIFIER_MODEL") or "claude-sonnet-5-5"
+    return AnswerPipeline(
+        _make_retriever(store, args),
+        Answerer(client, answerer_model),
+        Verifier(client, verifier_model),
+        k=args.k,
+    )
+
+
+def _ask(args: argparse.Namespace) -> int:
+    _load_dotenv()
+    from filing_analyst.generation import load_price_table
+    from filing_analyst.retrieval import Scope
+
+    store = _load_index(args.index)
+    if store is None:
+        return 1
+
+    pipeline = _build_pipeline(store, args)
+    items = _parse_items(args.items)
+    scope = Scope(items=frozenset(items)) if items else None
+    answer = pipeline.answer(args.question, scope=scope, k=args.k)
+
+    print(f"\nQ: {args.question}\n")
+    if answer.refused:
+        print(f"REFUSED: {answer.refusal_reason}")
+    else:
+        print(answer.text)
+        print("\nSources:")
+        for citation in answer.citations:
+            print(f"  - {citation}")
+
+    dropped = answer.dropped_claims
+    if dropped and (args.show_dropped or answer.refused):
+        print(f"\nCut by the verifier ({len(dropped)}):")
+        for claim in dropped:
+            print(f"  [{claim.verdict}] {claim.text[:90]}")
+            if claim.reason:
+                print(f"       {claim.reason[:90]}")
+    elif dropped:
+        print(f"\n({len(dropped)} claim(s) cut by the verifier — --show-dropped to see them)")
+
+    print(f"\n{answer.usage.summary(load_price_table())}")
+    return 0
+
+
+def _eval_answers(store, args: argparse.Namespace, questions) -> int:
+    from filing_analyst.evaluation import evaluate_answers
+    from filing_analyst.generation import load_price_table
+
+    prices = load_price_table()
+    pipeline = _build_pipeline(store, args)
+    report = evaluate_answers(pipeline, questions, k=args.k, prices=prices)
+
+    if args.json:
+        print(json.dumps(report.as_dict(), indent=2))
+        return 0
+
+    print(
+        f"\n{report.answerable} answerable + {report.unanswerable} unanswerable "
+        f"questions | retriever: {args.retriever} | k={args.k}\n"
+    )
+    print(f"  grounded answer rate    {report.grounded_rate:>7.1%}   "
+          "(answer contains the expected span)")
+    print(f"  false refusal rate      {report.false_refusal_rate:>7.1%}   "
+          "(refused something answerable)")
+    print(f"  correct refusal rate    {report.correct_refusal_rate:>7.1%}   "
+          "(refused the unanswerable)")
+    print(f"  claims drafted          {report.claims_total:>7}")
+    print(f"  claims cut by verifier  {report.claims_dropped:>7}   "
+          f"({report.claim_drop_rate:.1%})")
+    print(f"  fabricated citations    {report.fabricated_citations:>7}   "
+          "(cited an excerpt never retrieved)")
+    total = report.input_tokens + report.output_tokens
+    per_q = total // max(report.answerable + report.unanswerable, 1)
+    cost = f"{report.total_cost:.4f}" if report.total_cost is not None else "unpriced"
+    print(f"  tokens                  {total:>7}   ({per_q}/question)")
+    print(f"  cost                    {cost:>7}   (set MODEL_PRICES to price it)")
+
+    wrong = [r for r in report.results if r.wrongly_answered]
+    if wrong:
+        print(f"\nANSWERED THE UNANSWERABLE ({len(wrong)}) — the failure that matters most:")
+        for result in wrong:
+            print(f"  {result.question.id}  {result.answer.text[:88]}")
+
+    ungrounded = [
+        r for r in report.results if not r.question.unanswerable and not r.grounded
+    ]
+    if ungrounded:
+        print(f"\nnot grounded ({len(ungrounded)}):")
+        for result in ungrounded:
+            state = "refused" if result.answer.refused else "answered"
+            print(f"  {result.question.id}  [{state}] {result.question.question[:62]}")
     return 0
 
 

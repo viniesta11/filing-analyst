@@ -3,10 +3,13 @@
 Cited question answering over SEC filings — and, more to the point, an
 evaluation harness strict enough to tell when it is wrong.
 
-> **Status: stages 1–3 of 6.** Ingestion, structure-aware parsing, chunking,
-> embedding, dense/lexical/hybrid retrieval and the retrieval evaluation harness
-> all work end-to-end against live EDGAR. Answer generation, the agent pipeline,
-> reranking and CI gates are not built yet. This README says which is which, and
+> **Status: stages 1–4 of 6.** Ingestion, structure-aware parsing, chunking,
+> embedding, dense/lexical/hybrid retrieval, the retrieval harness, and answer
+> generation with an independent verifier are all built. **Retrieval numbers
+> below are measured; generation numbers are not yet** — the generation pipeline
+> is fully tested against a scripted client but has never been run against a
+> live model, because no API key was configured. Planner decomposition,
+> reranking and CI gates are not built. This README says which is which, and
 > reports the numbers that exist rather than the ones intended.
 
 ## The problem
@@ -102,13 +105,14 @@ reasonable designs.
 ```bash
 cp .env.example .env          # then put your own contact address in it
 pip install -e ".[dev,rag]"
-pytest                        # 141 tests, no network, no API key
+pytest                        # 173 tests, no network, no API key
 filing-analyst ingest --ticker AAPL --forms 10-K --limit 2
 filing-analyst sections data/raw/320193_10-K_0000320193-25-000079.json
 filing-analyst index
 filing-analyst search "how did Greater China net sales change" -k 5
 filing-analyst search "supplier facilities" --retriever lexical
 filing-analyst eval --compare
+filing-analyst ask "where are supplier facilities?"   # needs ANTHROPIC_API_KEY
 ```
 
 Parsing a real filing:
@@ -157,6 +161,53 @@ the chunk prefixed with that provenance, while the stored text stays verbatim.
 Prefixing the stored text instead would put synthetic words inside every
 quotation — and a citation a reader cannot match against the source document is
 not a citation.
+
+### The verifier sees only what a claim cites
+
+This is the decision the generation stage rests on. The answerer drafts separate
+factual claims, each citing specific excerpts. The verifier then checks each
+claim **against only the excerpts that claim cited** — not against everything
+that was retrieved.
+
+Shown the whole context, a verifier could confirm a claim against some *other*
+excerpt, and the citation would become decorative: the answer would be true and
+the pointer wrong. That is the failure an analyst cannot detect by reading the
+output, and therefore the one that destroys the tool's usefulness. Checking
+against the cited text alone is what makes a citation load-bearing.
+
+It costs one model call per claim rather than one per answer. That is the
+deliberate trade — the expensive thing is the thing the product is for.
+
+### Fabricated citations are caught without a model call
+
+A claim citing an excerpt that was never retrieved is a fabricated citation, and
+finding it needs no judgement — just a set membership test. Spending a model
+call to discover that would be slower, costlier and less reliable than a lookup.
+Those claims never reach the verifier at all.
+
+### Everything fails closed
+
+A malformed response, an empty retrieval, a claim with no citation, zero
+surviving claims — each produces a refusal, not a best-effort answer. A tool
+whose premise is "it refuses when the filings do not support an answer" cannot
+degrade into guessing under stress without invalidating the only guarantee it
+makes. There are tests for each of those branches.
+
+### Excerpts are labelled E1..En, not by chunk id
+
+Models copy short labels accurately and mangle long ones like
+`0000320193-25-000079:I.1A:1`. Labels map back to real chunks on return, so a
+label outside the offered range is still caught as fabricated.
+
+### Tokens are measured; price is configuration
+
+Usage comes back from the API and is recorded exactly. Converting it to money
+needs a price table, and prices change — so there is no hardcoded rate anywhere
+in this repository. An unconfigured table reports cost as *unpriced* rather than
+quietly presenting a stale number as fact, and a partially-priced run reports no
+total at all, because a total that silently omits the costliest model is worse
+than no total. Set `MODEL_PRICES=claude-sonnet-5-5=3:15,claude-haiku-5-5=0.8:4`
+(per million tokens, input:output) to price a run.
 
 ### Scope is an argument, not a query string
 
@@ -227,10 +278,13 @@ EDGAR ingest ──► section parser ──► chunker ──► embeddings ─
                                             (RRF | weighted) ✅
                                           + scope predicate   ✅
                                                   │
-  question ──► PLANNER agent ──► retrieval ✅ ──► VERIFIER agent ──► answer
-      ⬜      decomposes into    + reranking ⬜    checks every  ⬜   + citations
-              sub-questions ⬜                    claim against        (or refusal)
-                                                  the retrieved text
+  question ──► PLANNER agent ──► retrieval ✅ ──► ANSWERER ✅ ──► VERIFIER ✅
+      ⬜      decomposes into    + reranking ⬜   drafts claims   checks each claim
+              sub-questions ⬜                   + citations     against ONLY the
+                                                                excerpts it cited
+                                                                       │
+                                        answer + citations ◄───────────┘
+                                        (or refusal) ✅
 ```
 
 The verifier is the interesting one: it reads the draft answer alongside the
@@ -255,15 +309,35 @@ Built, measured ✅ · planned ⬜:
 
 | Metric | Status |
 |---|---|
-| Section recall@k | ✅ |
-| Phrase recall@k, MRR, P@k | ✅ |
-| Side-by-side retriever comparison | ✅ |
-| Golden-set/corpus consistency check | ✅ |
-| Citation accuracy — does the cited paragraph contain the claim? | ⬜ |
-| Hallucination rate — unsupported claims per 100 answers | ⬜ |
-| Refusal correctness — refuses when it should, and only then | ⬜ |
-| Cost and p95 latency per query | ⬜ |
-| CI gates: a prompt change that raises hallucination rate fails the build | ⬜ |
+| Section recall@k | ✅ measured |
+| Phrase recall@k, MRR, P@k | ✅ measured |
+| Side-by-side retriever comparison | ✅ measured |
+| Golden-set/corpus consistency check | ✅ measured |
+| Grounded answer rate — the shown answer contains the expected span | ✅ built, not yet run live |
+| Correct refusal rate — refuses the unanswerable | ✅ built, not yet run live |
+| False refusal rate — refuses something answerable | ✅ built, not yet run live |
+| Claim drop rate — share of drafted claims the verifier cut | ✅ built, not yet run live |
+| Fabricated citations — cited an excerpt never retrieved | ✅ built, not yet run live |
+| Token and cost accounting per question | ✅ built, not yet run live |
+| p95 latency per query | ⬜ |
+| CI gates: a prompt change that raises the drop rate fails the build | ⬜ |
+
+**Grounded answer rate needs no LLM judge.** The golden set already carries the
+span the answer must contain, so correctness is a substring test against the
+final text: no judge, no judge-of-the-judge, no spend, and no disagreement
+between runs. A judge would be needed for nuanced partial credit; it is not
+needed to catch the failures that matter.
+
+**Claim drop rate is not a quality score on its own.** Zero could mean a careful
+answerer or a rubber-stamp verifier, and only the grounded and refusal rates
+beside it tell those apart. It is reported next to them for that reason.
+
+To produce the generation numbers, set `ANTHROPIC_API_KEY` in `.env` and run:
+
+```bash
+filing-analyst ask "how did Greater China net sales change in 2025?" --show-dropped
+filing-analyst eval --answers -k 8
+```
 
 ## Deliberate non-choices
 
@@ -284,7 +358,9 @@ Built, measured ✅ · planned ⬜:
   provenance prefix would add "Apple Inc. 10-K Item 1A Risk Factors" to every
   single document, inflating the document frequency of exactly the terms a
   scoped query uses and flattening their IDF to nothing.
-- **No reranker and no agents yet.** Same discipline as the hybrid: adding them
+- **No planner agent yet.** Question decomposition is the remaining agent, and
+  it only earns its place once there are generation numbers to show it moving.
+- **No reranker yet.** Same discipline as the hybrid: adding them
   before the current numbers exist would mean never knowing what either was
   worth.
 - **Embeddings run locally on CPU**, so retrieval can be built and evaluated at

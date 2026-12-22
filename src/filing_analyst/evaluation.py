@@ -31,6 +31,8 @@ from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from filing_analyst.generation import UsageLedger
+from filing_analyst.pipeline import FABRICATED, Answer
 from filing_analyst.retrieval import Retrieved, Retriever, Scope
 
 _WS = re.compile(r"\s+")
@@ -239,3 +241,156 @@ def validate_golden(questions: Iterable[GoldenQuestion], corpus_text: str) -> li
             if _normalise(phrase) not in haystack:
                 problems.append(f"{question.id}: phrase not found in corpus: {phrase!r}")
     return problems
+
+
+# ---------------------------------------------------------------------------
+# Generation metrics
+# ---------------------------------------------------------------------------
+#
+# Deliberately cheap to compute. The golden set already carries the span the
+# answer must contain, so "did it actually answer correctly" is a substring test
+# against the final text -- no LLM judge, no judge-of-the-judge, no spend, and
+# no disagreement between runs. An LLM judge would be needed for nuanced partial
+# credit; it is not needed to catch the failures that matter here.
+#
+# Fabricated citations are likewise counted mechanically: a claim citing an
+# excerpt that was never retrieved is caught by set membership.
+
+
+@dataclass
+class AnswerResult:
+    """What the pipeline did with one golden question."""
+
+    question: GoldenQuestion
+    answer: "Answer"
+
+    @property
+    def grounded(self) -> bool:
+        """The shown answer contains an expected span."""
+        if self.question.unanswerable or not self.question.must_contain:
+            return False
+        body = _normalise(self.answer.text)
+        return any(_normalise(phrase) in body for phrase in self.question.must_contain)
+
+    @property
+    def correctly_refused(self) -> bool:
+        return self.question.unanswerable and self.answer.refused
+
+    @property
+    def wrongly_refused(self) -> bool:
+        return not self.question.unanswerable and self.answer.refused
+
+    @property
+    def wrongly_answered(self) -> bool:
+        """Produced an answer to something the filings cannot support."""
+        return self.question.unanswerable and not self.answer.refused
+
+
+@dataclass
+class AnswerReport:
+    """Aggregate generation metrics."""
+
+    answerable: int
+    unanswerable: int
+    grounded_rate: float
+    false_refusal_rate: float
+    correct_refusal_rate: float
+    claims_total: int
+    claims_dropped: int
+    fabricated_citations: int
+    input_tokens: int
+    output_tokens: int
+    total_cost: float | None
+    results: list[AnswerResult] = field(default_factory=list)
+
+    @property
+    def claim_drop_rate(self) -> float:
+        """Share of drafted claims the verifier cut.
+
+        Not a quality score on its own: zero could mean a careful answerer or a
+        rubber-stamp verifier, and the two are told apart by the grounded and
+        refusal rates beside it.
+        """
+        return self.claims_dropped / self.claims_total if self.claims_total else 0.0
+
+    def as_dict(self) -> dict:
+        return {
+            "answerable": self.answerable,
+            "unanswerable": self.unanswerable,
+            "grounded_rate": round(self.grounded_rate, 4),
+            "false_refusal_rate": round(self.false_refusal_rate, 4),
+            "correct_refusal_rate": round(self.correct_refusal_rate, 4),
+            "claims_total": self.claims_total,
+            "claims_dropped": self.claims_dropped,
+            "claim_drop_rate": round(self.claim_drop_rate, 4),
+            "fabricated_citations": self.fabricated_citations,
+            "input_tokens": self.input_tokens,
+            "output_tokens": self.output_tokens,
+            "total_cost": self.total_cost,
+        }
+
+
+def evaluate_answers(
+    pipeline,
+    questions: Iterable[GoldenQuestion],
+    *,
+    k: int = 8,
+    scope_to_accession: bool = True,
+    prices: dict[str, tuple[float, float]] | None = None,
+) -> AnswerReport:
+    """Run the golden set through an answer pipeline and aggregate the metrics.
+
+    Args:
+        pipeline: An object with ``answer(question, *, scope, k)``.
+        questions: The golden set, answerable and unanswerable alike.
+        k: Excerpts to retrieve per question.
+        scope_to_accession: Restrict each question to its own filing.
+        prices: Optional ``{model: (input_per_million, output_per_million)}``.
+    """
+    results: list[AnswerResult] = []
+    input_tokens = output_tokens = 0
+    all_calls = []
+
+    for question in questions:
+        scope = (
+            Scope(accessions=frozenset({question.accession}))
+            if scope_to_accession and question.accession
+            else None
+        )
+        answer = pipeline.answer(question.question, scope=scope, k=k)
+        results.append(AnswerResult(question=question, answer=answer))
+        input_tokens += answer.usage.input_tokens
+        output_tokens += answer.usage.output_tokens
+        all_calls.extend(answer.usage.calls)
+
+    answerable = [r for r in results if not r.question.unanswerable]
+    unanswerable = [r for r in results if r.question.unanswerable]
+    claims = [claim for r in results for claim in r.answer.claims]
+
+    combined = UsageLedger(calls=all_calls)
+    return AnswerReport(
+        answerable=len(answerable),
+        unanswerable=len(unanswerable),
+        grounded_rate=(
+            sum(r.grounded for r in answerable) / len(answerable) if answerable else 0.0
+        ),
+        false_refusal_rate=(
+            sum(r.wrongly_refused for r in answerable) / len(answerable)
+            if answerable
+            else 0.0
+        ),
+        correct_refusal_rate=(
+            sum(r.correctly_refused for r in unanswerable) / len(unanswerable)
+            if unanswerable
+            else 0.0
+        ),
+        claims_total=len(claims),
+        claims_dropped=sum(1 for claim in claims if not claim.is_supported),
+        fabricated_citations=sum(
+            1 for claim in claims if claim.verdict == FABRICATED
+        ),
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        total_cost=combined.total_cost(prices),
+        results=results,
+    )
