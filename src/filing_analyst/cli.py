@@ -5,9 +5,15 @@ from __future__ import annotations
 import argparse
 import json
 import logging
+import os
 import sys
 from pathlib import Path
 
+from filing_analyst.chunking import (
+    DEFAULT_CHUNK_CHARS,
+    DEFAULT_OVERLAP_CHARS,
+    chunk_filing,
+)
 from filing_analyst.config import ConfigError, Settings
 from filing_analyst.edgar.client import EdgarClient, EdgarHTTPError
 from filing_analyst.edgar.submissions import (
@@ -60,6 +66,37 @@ def build_parser() -> argparse.ArgumentParser:
     )
     inspect.add_argument("path", help="path to an ingested .json file")
 
+    index = subcommands.add_parser(
+        "index", help="chunk and embed ingested filings into a searchable index"
+    )
+    index.add_argument("--raw", default="data/raw", help="ingested filings directory")
+    index.add_argument("--out", default="data/index", help="where to write the index")
+    index.add_argument(
+        "--items", default=None, help="restrict to these items, e.g. 1A,7,7A"
+    )
+    index.add_argument("--chunk-chars", type=int, default=DEFAULT_CHUNK_CHARS)
+    index.add_argument("--overlap-chars", type=int, default=DEFAULT_OVERLAP_CHARS)
+
+    search = subcommands.add_parser("search", help="query the index")
+    search.add_argument("question", help="the question, quoted")
+    search.add_argument("--index", default="data/index")
+    search.add_argument("-k", type=int, default=5)
+    search.add_argument("--items", default=None, help="restrict to these items")
+    search.add_argument("--chars", type=int, default=300, help="excerpt length")
+
+    evaluate_cmd = subcommands.add_parser(
+        "eval", help="score retrieval against the golden set"
+    )
+    evaluate_cmd.add_argument("--index", default="data/index")
+    evaluate_cmd.add_argument("--golden", default="eval/golden.jsonl")
+    evaluate_cmd.add_argument(
+        "-k", type=int, action="append", default=None, help="repeatable, e.g. -k 1 -k 5"
+    )
+    evaluate_cmd.add_argument("--json", action="store_true", help="machine-readable output")
+    evaluate_cmd.add_argument(
+        "--no-validate", action="store_true", help="skip the golden-set sanity check"
+    )
+
     return parser
 
 
@@ -84,6 +121,12 @@ def main(argv: list[str] | None = None) -> int:
         return _ingest(args)
     if args.command == "sections":
         return _sections(args)
+    if args.command == "index":
+        return _index(args)
+    if args.command == "search":
+        return _search(args)
+    if args.command == "eval":
+        return _eval(args)
     return 2
 
 
@@ -180,6 +223,167 @@ def _sections(args: argparse.Namespace) -> int:
     for section in payload["sections"]:
         flag = "  <-- short" if section["characters"] < 200 else ""
         print(f"{section['key']:<8} {section['characters']:>10,}  {section['title'][:60]}{flag}")
+    return 0
+
+
+def _parse_items(raw: str | None) -> tuple[str, ...] | None:
+    if not raw:
+        return None
+    return tuple(item.strip().upper() for item in raw.split(",") if item.strip())
+
+
+def _build_embedder(model_name: str):
+    """Load the local embedding model, with a usable message if torch is absent."""
+    from filing_analyst.embeddings import SentenceTransformerEmbedder
+
+    try:
+        return SentenceTransformerEmbedder(model_name)
+    except ImportError as exc:
+        raise SystemExit(
+            "the embedding model needs the optional 'rag' extras: "
+            'pip install -e ".[rag]"'
+        ) from exc
+
+
+def _index(args: argparse.Namespace) -> int:
+    _load_dotenv()
+    from filing_analyst.store import NumpyStore
+
+    raw_dir = Path(args.raw)
+    paths = sorted(raw_dir.glob("*.json"))
+    if not paths:
+        print(f"no ingested filings in {raw_dir} — run 'ingest' first", file=sys.stderr)
+        return 1
+
+    items = _parse_items(args.items)
+    chunks = []
+    for path in paths:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        produced = chunk_filing(
+            payload,
+            chunk_chars=args.chunk_chars,
+            overlap_chars=args.overlap_chars,
+            items=items,
+        )
+        log.info("%s -> %d chunks", path.name, len(produced))
+        chunks.extend(produced)
+
+    if not chunks:
+        print("no chunks produced", file=sys.stderr)
+        return 1
+
+    settings_model = os.environ.get("EMBEDDING_MODEL") or "BAAI/bge-small-en-v1.5"
+    embedder = _build_embedder(settings_model)
+    log.info("embedding %d chunks with %s", len(chunks), embedder.name)
+    vectors = embedder.encode([chunk.embed_text for chunk in chunks])
+
+    store = NumpyStore(embedder.dimension, embedder_name=embedder.name)
+    store.add(chunks, vectors)
+    store.save(Path(args.out))
+
+    sections = {chunk.section_key for chunk in chunks}
+    longest = max(len(chunk.text) for chunk in chunks)
+    mean = sum(len(chunk.text) for chunk in chunks) // len(chunks)
+    print(
+        f"indexed {len(chunks)} chunks from {len(paths)} filing(s), "
+        f"{len(sections)} sections, mean {mean} chars, longest {longest} -> {args.out}"
+    )
+    return 0
+
+
+def _load_index(path: str):
+    from filing_analyst.store import NumpyStore
+
+    directory = Path(path)
+    if not (directory / "index.json").exists():
+        print(f"no index at {directory} — run 'index' first", file=sys.stderr)
+        return None
+    return NumpyStore.load(directory)
+
+
+def _search(args: argparse.Namespace) -> int:
+    _load_dotenv()
+    from filing_analyst.retrieval import DenseRetriever, Scope
+
+    store = _load_index(args.index)
+    if store is None:
+        return 1
+
+    embedder = _build_embedder(store.embedder_name or "BAAI/bge-small-en-v1.5")
+    retriever = DenseRetriever(store, embedder)
+    items = _parse_items(args.items)
+    scope = Scope(items=frozenset(items)) if items else None
+
+    hits = retriever.search(args.question, k=args.k, scope=scope)
+    if not hits:
+        print("no results")
+        return 0
+
+    for hit in hits:
+        excerpt = " ".join(hit.chunk.text.split())[: args.chars]
+        print(f"\n[{hit.rank}] {hit.score:.3f}  {hit.citation}")
+        print(f"      {hit.chunk.index_url}")
+        print(f"      {excerpt}...")
+    return 0
+
+
+def _eval(args: argparse.Namespace) -> int:
+    _load_dotenv()
+    from filing_analyst.evaluation import evaluate, load_golden, validate_golden
+    from filing_analyst.retrieval import DenseRetriever
+
+    store = _load_index(args.index)
+    if store is None:
+        return 1
+
+    golden_path = Path(args.golden)
+    if not golden_path.exists():
+        print(f"no golden set at {golden_path}", file=sys.stderr)
+        return 1
+    questions = load_golden(golden_path)
+
+    if not args.no_validate:
+        corpus = "\n".join(chunk.text for chunk in store.chunks)
+        problems = validate_golden(questions, corpus)
+        if problems:
+            # A bad golden set reads as a retriever failure, so it fails here
+            # instead of quietly lowering the score.
+            print("golden set is inconsistent with the corpus:", file=sys.stderr)
+            for problem in problems:
+                print(f"  - {problem}", file=sys.stderr)
+            return 1
+
+    embedder = _build_embedder(store.embedder_name or "BAAI/bge-small-en-v1.5")
+    retriever = DenseRetriever(store, embedder)
+    depths = sorted(set(args.k or [1, 3, 5, 10]))
+
+    reports = {depth: evaluate(retriever, questions, k=depth) for depth in depths}
+
+    if args.json:
+        print(json.dumps({str(d): r.as_dict() for d, r in reports.items()}, indent=2))
+        return 0
+
+    first = reports[depths[0]]
+    print(
+        f"{len(store)} chunks indexed | {first.graded} graded questions, "
+        f"{first.skipped_unanswerable} unanswerable held back for the refusal stage\n"
+    )
+    print(f"{'k':>4}  {'section recall':>14}  {'phrase recall':>13}  {'MRR':>6}  {'P@k':>6}")
+    for depth in depths:
+        report = reports[depth]
+        print(
+            f"{depth:>4}  {report.section_recall:>13.1%}  {report.phrase_recall:>12.1%}  "
+            f"{report.mean_reciprocal_rank:>6.3f}  {report.precision_at_k:>6.3f}"
+        )
+
+    deepest = reports[depths[-1]]
+    if deepest.misses:
+        print(f"\nnot retrieved at k={depths[-1]} ({len(deepest.misses)}):")
+        for miss in deepest.misses:
+            print(f"  {miss.question.id}  {miss.question.question[:66]}")
+            print(f"            wanted: {miss.question.must_contain}")
+    else:
+        print(f"\nevery answer span retrieved at k={depths[-1]}")
     return 0
 
 
