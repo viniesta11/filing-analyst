@@ -1,0 +1,27 @@
+# Secrets — never commit
+.env
+*.key
+
+# EDGAR response cache (regenerable, large)
+.cache/
+data/raw/
+data/index/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+venv/
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+
+# Models downloaded at runtime
+.models/
+
+# OS
+Thumbs.db
+.DS_Store
